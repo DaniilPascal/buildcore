@@ -52,7 +52,7 @@
       </div>
       <div class="field">
         <label for="price">Цена до, ₽</label>
-        <input id="price" name="price" type="number" value="70000" min="1000" step="500">
+        <input id="price" name="price" type="number" value="0" min="0" step="500" placeholder="0 — без ограничения">
       </div>
       <div class="field">
         <label for="sort">Сортировка</label>
@@ -69,6 +69,7 @@
     </form>
 
     <section class="section" aria-label="Список товаров">
+      <p class="panel" data-catalog-empty hidden>Ничего не найдено. Измените фильтры или сбросьте поиск.</p>
       <div class="catalog-grid" data-catalog-grid></div>
     </section>
   </main>

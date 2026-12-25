@@ -18,11 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -31,6 +32,51 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR = os.environ.get("BUILDCORE_DB_DIR", os.path.join(BASE_DIR, "database"))
 DB_PATH = os.path.join(DB_DIR, "buildcore.db")
 SCHEMA_PATH = os.path.join(BASE_DIR, "database", "schema.sql")
+
+SESSION_COOKIE = "buildcore_session"
+SESSION_MAX_AGE = 60 * 60 * 24 * 14
+MAX_ITEM_QTY = 99
+DISCOUNT_THRESHOLD = 100000
+DISCOUNT_RATE = 0.08
+
+CATALOG: dict[str, dict[str, Any]] = {
+    "cpu-i5": {"name": "Intel Core i5-14600K", "price": 28990, "category": "cpu", "socket": "LGA1700"},
+    "cpu-r5": {"name": "AMD Ryzen 5 7600X", "price": 24490, "category": "cpu", "socket": "AM5"},
+    "gpu-4070": {"name": "GeForce RTX 4070 Super", "price": 64990, "category": "gpu", "socket": None},
+    "gpu-7800": {"name": "Radeon RX 7800 XT", "price": 54990, "category": "gpu", "socket": None},
+    "ram-32": {"name": "Kingston Fury 32 ГБ", "price": 11490, "category": "ram", "socket": None},
+    "ram-16": {"name": "Corsair Vengeance 16 ГБ", "price": 7290, "category": "ram", "socket": None},
+    "mb-b650": {"name": "ASUS TUF B650-PLUS", "price": 18490, "category": "mb", "socket": "AM5"},
+    "mb-b760": {"name": "MSI MAG B760", "price": 17990, "category": "mb", "socket": "LGA1700"},
+    "ssd-990": {"name": "Samsung 990 PRO 1 ТБ", "price": 10990, "category": "ssd", "socket": None},
+    "ssd-sn850": {"name": "WD Black SN850X 2 ТБ", "price": 16490, "category": "ssd", "socket": None},
+    "psu-750": {"name": "Corsair RM750e", "price": 9990, "category": "psu", "socket": None},
+    "psu-850": {"name": "be quiet! 850W", "price": 12490, "category": "psu", "socket": None},
+    "case-h5": {"name": "NZXT H5 Flow", "price": 8990, "category": "case", "socket": None},
+    "cooler-ak620": {"name": "DeepCool AK620", "price": 5490, "category": "cooler", "socket": None},
+    "cpu-i7": {"name": "Intel Core i7-14700K", "price": 42990, "category": "cpu", "socket": "LGA1700"},
+    "cpu-r7": {"name": "AMD Ryzen 7 7800X3D", "price": 44990, "category": "cpu", "socket": "AM5"},
+    "gpu-4060": {"name": "GeForce RTX 4060", "price": 34990, "category": "gpu", "socket": None},
+    "gpu-4080": {"name": "GeForce RTX 4080 Super", "price": 119990, "category": "gpu", "socket": None},
+    "ram-64": {"name": "G.Skill Trident Z5 64 ГБ", "price": 22990, "category": "ram", "socket": None},
+    "ssd-500": {"name": "Kingston NV2 500 ГБ", "price": 4490, "category": "ssd", "socket": None},
+    "mb-x670": {"name": "Gigabyte X670 Aorus Elite", "price": 28990, "category": "mb", "socket": "AM5"},
+    "psu-650": {"name": "be quiet! System Power 10 650W", "price": 6990, "category": "psu", "socket": None},
+    "case-lancool": {"name": "Lian Li Lancool 216", "price": 10990, "category": "case", "socket": None},
+    "cooler-liquid": {"name": "Arctic Liquid Freezer II 240", "price": 9990, "category": "cooler", "socket": None},
+}
+
+SINGLE_QTY_CATEGORIES = {"cpu", "mb"}
+REQUIRED_CATEGORIES = {
+    "cpu": "процессор",
+    "mb": "материнская плата",
+    "ram": "оперативная память",
+    "ssd": "накопитель",
+    "psu": "блок питания",
+    "case": "корпус",
+}
+STATIC_DIRS = {"css", "js", "images"}
+STATIC_EXTS = {".html", ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
 
 
 def hash_password(password: str) -> str:
@@ -70,13 +116,13 @@ def init_db() -> None:
         admin_email = "admin@buildcore.local"
         admin_pass = hash_password("123456")
         admin = conn.execute(
-            "SELECT id FROM users WHERE email = ? OR lower(name) = ?",
-            (admin_email, "admin"),
+            "SELECT id FROM users WHERE email = ?",
+            (admin_email,),
         ).fetchone()
         if admin:
             conn.execute(
-                "UPDATE users SET name = ?, email = ?, password = ?, is_admin = 1 WHERE id = ?",
-                ("Администратор", admin_email, admin_pass, admin["id"]),
+                "UPDATE users SET name = ?, password = ?, is_admin = 1 WHERE id = ?",
+                ("Администратор", admin_pass, admin["id"]),
             )
         else:
             conn.execute(
@@ -108,6 +154,143 @@ def order_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return data
 
 
+def session_token_from_request(request: Request) -> str | None:
+    auth = request.headers.get("Authorization") or ""
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if token:
+            return token
+    cookie = request.cookies.get(SESSION_COOKIE)
+    if cookie:
+        return cookie.strip()
+    return None
+
+
+def create_session(conn: sqlite3.Connection, user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions (token, user_id) VALUES (?, ?)",
+        (token, user_id),
+    )
+    return token
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE, path="/")
+
+
+def get_user_by_session(request: Request) -> sqlite3.Row | None:
+    token = session_token_from_request(request)
+    if not token:
+        return None
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """
+            SELECT u.*
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def require_user(request: Request) -> sqlite3.Row:
+    user = get_user_by_session(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Нужна авторизация")
+    return user
+
+
+def require_admin(request: Request) -> sqlite3.Row:
+    user = require_user(request)
+    if not int(user["is_admin"] or 0):
+        raise HTTPException(status_code=403, detail="Доступ только для администратора")
+    return user
+
+
+def price_order_items(raw_items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    if not raw_items:
+        raise HTTPException(status_code=400, detail="Сборка пуста")
+
+    priced: list[dict[str, Any]] = []
+    subtotal = 0
+    seen_categories: set[str] = set()
+    cpu_socket: str | None = None
+    mb_socket: str | None = None
+
+    for item in raw_items:
+        product_id = str(item.get("id") or "").strip()
+        product = CATALOG.get(product_id)
+        if not product:
+            raise HTTPException(status_code=400, detail="Неизвестный товар в сборке")
+        try:
+            qty = int(item.get("qty") or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректное количество") from exc
+        if qty < 1 or qty > MAX_ITEM_QTY:
+            raise HTTPException(status_code=400, detail="Некорректное количество")
+
+        category = str(product["category"])
+        if category in seen_categories:
+            raise HTTPException(
+                status_code=400,
+                detail="В сборке может быть только одна деталь каждой категории",
+            )
+        seen_categories.add(category)
+        if category in SINGLE_QTY_CATEGORIES and qty != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="В сборке может быть только одна деталь каждой категории",
+            )
+
+        if category == "cpu":
+            cpu_socket = product.get("socket")
+        elif category == "mb":
+            mb_socket = product.get("socket")
+
+        line = product["price"] * qty
+        subtotal += line
+        priced.append(
+            {
+                "id": product_id,
+                "name": product["name"],
+                "qty": qty,
+                "price": product["price"],
+            }
+        )
+
+    if cpu_socket and mb_socket and cpu_socket != mb_socket:
+        raise HTTPException(
+            status_code=400,
+            detail="Процессор и плата с разными сокетами",
+        )
+
+    missing = [name for category, name in REQUIRED_CATEGORIES.items() if category not in seen_categories]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail="Добавьте обязательные детали: " + ", ".join(missing),
+        )
+
+    discount = round(subtotal * DISCOUNT_RATE) if subtotal >= DISCOUNT_THRESHOLD else 0
+    return priced, subtotal - discount
+
+
 class RegisterIn(BaseModel):
     name: str = Field(min_length=2)
     email: str
@@ -120,11 +303,9 @@ class LoginIn(BaseModel):
 
 
 class OrderIn(BaseModel):
-    user_id: int
     phone: str = Field(min_length=10)
     comment: str = ""
     items: list[dict[str, Any]]
-    total: int = Field(ge=0)
 
 
 class FeedbackIn(BaseModel):
@@ -155,7 +336,7 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/register")
-def register(payload: RegisterIn) -> dict[str, Any]:
+def register(payload: RegisterIn, response: Response) -> dict[str, Any]:
     name = payload.name.strip()
     email = payload.email.strip().lower()
     if "@" not in email or "." not in email:
@@ -168,22 +349,24 @@ def register(payload: RegisterIn) -> dict[str, Any]:
                 "INSERT INTO users (name, email, password, is_admin) VALUES (?, ?, ?, 0)",
                 (name, email, hash_password(payload.password)),
             )
-            conn.commit()
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
                 status_code=409, detail="Такой email уже зарегистрирован"
             ) from exc
 
+        token = create_session(conn, cur.lastrowid)
+        conn.commit()
         row = conn.execute(
             "SELECT * FROM users WHERE id = ?", (cur.lastrowid,)
         ).fetchone()
-        return {"ok": True, "user": user_to_dict(row)}
+        set_session_cookie(response, token)
+        return {"ok": True, "user": user_to_dict(row), "token": token}
     finally:
         conn.close()
 
 
 @app.post("/api/login")
-def login(payload: LoginIn) -> dict[str, Any]:
+def login(payload: LoginIn, response: Response) -> dict[str, Any]:
     login_value = payload.email.strip().lower()
     password = payload.password
     if not login_value or not password:
@@ -194,43 +377,37 @@ def login(payload: LoginIn) -> dict[str, Any]:
         row = conn.execute(
             """
             SELECT * FROM users
-            WHERE password = ?
-              AND (
-                lower(email) = ?
-                OR lower(name) = ?
-                OR lower(email) LIKE ?
-              )
+            WHERE lower(email) = ? AND password = ?
             """,
-            (
-                hash_password(password),
-                login_value,
-                login_value,
-                login_value + "@%",
-            ),
+            (login_value, hash_password(password)),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=401, detail="Неверный логин или пароль")
-        return {"ok": True, "user": user_to_dict(row)}
+        token = create_session(conn, row["id"])
+        conn.commit()
+        set_session_cookie(response, token)
+        return {"ok": True, "user": user_to_dict(row), "token": token}
     finally:
         conn.close()
 
 
-def require_admin(admin_id: int | None) -> sqlite3.Row:
-    if not admin_id:
-        raise HTTPException(status_code=401, detail="Нужен вход администратора")
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (admin_id,)).fetchone()
-        if not row or not int(row["is_admin"] or 0):
-            raise HTTPException(status_code=403, detail="Доступ только для администратора")
-        return row
-    finally:
-        conn.close()
+@app.post("/api/logout")
+def logout(request: Request, response: Response) -> dict[str, Any]:
+    token = session_token_from_request(request)
+    if token:
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+        finally:
+            conn.close()
+    clear_session_cookie(response)
+    return {"ok": True}
 
 
 @app.get("/api/users")
-def list_users(admin_id: int | None = None) -> dict[str, Any]:
-    require_admin(admin_id)
+def list_users(request: Request) -> dict[str, Any]:
+    require_admin(request)
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -242,29 +419,23 @@ def list_users(admin_id: int | None = None) -> dict[str, Any]:
 
 
 @app.post("/api/orders")
-def create_order(payload: OrderIn) -> dict[str, Any]:
-    if not payload.items:
-        raise HTTPException(status_code=400, detail="Сборка пуста")
+def create_order(payload: OrderIn, request: Request) -> dict[str, Any]:
+    user = require_user(request)
+    items, total = price_order_items(payload.items)
 
     conn = get_connection()
     try:
-        user = conn.execute(
-            "SELECT id FROM users WHERE id = ?", (payload.user_id,)
-        ).fetchone()
-        if not user:
-            raise HTTPException(status_code=401, detail="Пользователь не найден")
-
         cur = conn.execute(
             """
             INSERT INTO orders (user_id, phone, comment, items_json, total)
             VALUES (?, ?, ?, ?, ?)
             """,
             (
-                payload.user_id,
+                user["id"],
                 payload.phone.strip(),
                 payload.comment.strip(),
-                json.dumps(payload.items, ensure_ascii=False),
-                payload.total,
+                json.dumps(items, ensure_ascii=False),
+                total,
             ),
         )
         conn.commit()
@@ -277,32 +448,32 @@ def create_order(payload: OrderIn) -> dict[str, Any]:
 
 
 @app.get("/api/orders")
-def list_orders(admin_id: int | None = None, user_id: int | None = None) -> dict[str, Any]:
+def list_orders(request: Request, mine: bool = False) -> dict[str, Any]:
+    user = require_user(request)
     conn = get_connection()
     try:
-        if user_id is not None and admin_id is None:
+        if int(user["is_admin"] or 0) and not mine:
             rows = conn.execute(
-                "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC",
-                (user_id,),
+                """
+                SELECT o.*, u.email AS user_email, u.name AS user_name
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                ORDER BY o.id DESC
+                """
             ).fetchall()
-            return {"ok": True, "orders": [order_to_dict(row) for row in rows]}
+            orders = []
+            for row in rows:
+                item = order_to_dict(row)
+                item["user_email"] = row["user_email"]
+                item["user_name"] = row["user_name"]
+                orders.append(item)
+            return {"ok": True, "orders": orders}
 
-        require_admin(admin_id)
         rows = conn.execute(
-            """
-            SELECT o.*, u.email AS user_email, u.name AS user_name
-            FROM orders o
-            JOIN users u ON u.id = o.user_id
-            ORDER BY o.id DESC
-            """
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC",
+            (user["id"],),
         ).fetchall()
-        orders = []
-        for row in rows:
-            item = order_to_dict(row)
-            item["user_email"] = row["user_email"]
-            item["user_name"] = row["user_name"]
-            orders.append(item)
-        return {"ok": True, "orders": orders}
+        return {"ok": True, "orders": [order_to_dict(row) for row in rows]}
     finally:
         conn.close()
 
@@ -337,8 +508,8 @@ def create_feedback(payload: FeedbackIn) -> dict[str, Any]:
 
 
 @app.get("/api/feedback")
-def list_feedback(admin_id: int | None = None) -> dict[str, Any]:
-    require_admin(admin_id)
+def list_feedback(request: Request) -> dict[str, Any]:
+    require_admin(request)
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -356,11 +527,24 @@ def root() -> FileResponse:
 
 @app.get("/{file_path:path}")
 def static_file(file_path: str) -> FileResponse:
-    if file_path.startswith("api/"):
+    rel = file_path.replace("\\", "/").lstrip("/")
+    if not rel or rel.startswith("api/") or ".." in rel.split("/"):
         raise HTTPException(status_code=404, detail="Not found")
-    full = os.path.normpath(os.path.join(BASE_DIR, file_path))
-    if not full.startswith(BASE_DIR) or not os.path.isfile(full):
+
+    full = os.path.normpath(os.path.join(BASE_DIR, rel))
+    if not full.startswith(BASE_DIR + os.sep) or not os.path.isfile(full):
         raise HTTPException(status_code=404, detail="File not found")
+
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in STATIC_EXTS:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    if "/" not in rel:
+        if ext != ".html":
+            raise HTTPException(status_code=404, detail="File not found")
+    elif rel.split("/", 1)[0] not in STATIC_DIRS:
+        raise HTTPException(status_code=404, detail="File not found")
+
     return FileResponse(full)
 
 

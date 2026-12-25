@@ -18,15 +18,101 @@
     localStorage.setItem(key, JSON.stringify(value));
   }
 
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function productSocket(product) {
+    if (!product || !product.specs) return "";
+    return product.specs["Сокет"] || "";
+  }
+
+  function cartConflict(product, qty) {
+    const cart = getCart();
+    const same = cart.find(function (item) {
+      return item.id === product.id;
+    });
+    const otherCategory = cart.find(function (item) {
+      const existing = BuildCore.getProduct(item.id);
+      return existing && existing.category === product.category && item.id !== product.id;
+    });
+    if (otherCategory) {
+      return "В сборке может быть только одна деталь каждой категории";
+    }
+    if ((product.category === "cpu" || product.category === "mb") && ((same && same.qty + qty > 1) || qty > 1)) {
+      return "В сборке может быть только одна деталь каждой категории";
+    }
+    const socket = productSocket(product);
+    if (socket && (product.category === "cpu" || product.category === "mb")) {
+      const mismatch = cart.some(function (item) {
+        const existing = BuildCore.getProduct(item.id);
+        if (!existing) return false;
+        const otherSocket = productSocket(existing);
+        if (!otherSocket) return false;
+        if (product.category === "cpu" && existing.category === "mb") return socket !== otherSocket;
+        if (product.category === "mb" && existing.category === "cpu") return socket !== otherSocket;
+        return false;
+      });
+      if (mismatch) return "Процессор и плата с разными сокетами";
+    }
+    return "";
+  }
+
+  const REQUIRED_CATEGORIES = ["cpu", "mb", "ram", "ssd", "psu", "case"];
+  const CATEGORY_NAMES = {
+    cpu: "процессор",
+    mb: "материнская плата",
+    ram: "оперативная память",
+    ssd: "накопитель",
+    psu: "блок питания",
+    case: "корпус",
+  };
+
+  function buildIssues(cart) {
+    const products = cart.map(function (item) {
+      return BuildCore.getProduct(item.id);
+    });
+    const issues = [];
+    if (products.some(function (product) { return !product; })) {
+      issues.push("Удалите позиции, которых уже нет в каталоге.");
+    }
+    const categories = products.filter(Boolean).map(function (product) { return product.category; });
+    const missing = REQUIRED_CATEGORIES.filter(function (category) {
+      return !categories.includes(category);
+    });
+    if (missing.length) {
+      issues.push("Добавьте: " + missing.map(function (category) {
+        return CATEGORY_NAMES[category];
+      }).join(", ") + ".");
+    }
+    const cpu = products.find(function (product) { return product && product.category === "cpu"; });
+    const mb = products.find(function (product) { return product && product.category === "mb"; });
+    if (cpu && mb && productSocket(cpu) !== productSocket(mb)) {
+      issues.push("Сокеты процессора и платы не совпадают: " + productSocket(cpu) + " и " + productSocket(mb) + ".");
+    }
+    return issues;
+  }
+
   async function api(path, options) {
     const config = options || {};
+    const session = getSession();
+    const headers = Object.assign(
+      { "Content-Type": "application/json" },
+      config.headers || {}
+    );
+    if (session && session.token) {
+      headers.Authorization = "Bearer " + session.token;
+    }
     const response = await fetch(path, {
-      headers: Object.assign(
-        { "Content-Type": "application/json" },
-        config.headers || {}
-      ),
+      headers: headers,
       method: config.method || "GET",
       body: config.body,
+      credentials: "include",
     });
 
     let data = null;
@@ -108,7 +194,7 @@
         "</div>" +
         '<div class="auth-pane" data-auth-pane="login">' +
         '<form id="login-form" class="auth-form">' +
-        '<div class="field"><label for="login-email">Email или логин</label><input id="login-email" type="text" required placeholder="ivan@mail.ru"></div>' +
+        '<div class="field"><label for="login-email">Email</label><input id="login-email" type="email" required placeholder="ivan@mail.ru"></div>' +
         '<div class="field"><label for="login-password">Пароль</label><input id="login-password" type="password" required minlength="4" placeholder="Не менее 4 символов"></div>' +
         '<button class="button button-primary" type="submit">Войти</button>' +
         '<p class="form-status" data-login-status></p>' +
@@ -223,8 +309,10 @@
       const toggle = target.closest("[data-auth-toggle]");
       if (toggle) {
         if (toggle.getAttribute("data-auth-mode") === "logout" || getSession()) {
+          api("/api/logout", { method: "POST" }).catch(function () {});
           setSession(null);
           updateAuthUi();
+          document.dispatchEvent(new Event("buildcore:authchange"));
           toast("Вы вышли из аккаунта");
         } else {
           openAuthModal();
@@ -254,10 +342,11 @@
             method: "POST",
             body: JSON.stringify({ email: email, password: password }),
           });
-          setSession(data.user);
+          setSession(Object.assign({}, data.user, { token: data.token }));
           status.textContent = "Вход выполнен.";
           status.className = "form-status is-ok";
           updateAuthUi();
+          document.dispatchEvent(new Event("buildcore:authchange"));
           toast("Добро пожаловать, " + data.user.name);
           setTimeout(closeAuthModal, 400);
         } catch (error) {
@@ -281,10 +370,11 @@
             method: "POST",
             body: JSON.stringify({ name: name, email: email, password: password }),
           });
-          setSession(data.user);
+          setSession(Object.assign({}, data.user, { token: data.token }));
           status.textContent = "Аккаунт создан.";
           status.className = "form-status is-ok";
           updateAuthUi();
+          document.dispatchEvent(new Event("buildcore:authchange"));
           toast("Регистрация успешна");
           setTimeout(closeAuthModal, 400);
         } catch (error) {
@@ -298,6 +388,11 @@
   function addToCart(productId, qty) {
     const product = BuildCore.getProduct(productId);
     if (!product) return;
+    const conflict = cartConflict(product, qty);
+    if (conflict) {
+      toast(conflict, "error");
+      return;
+    }
     const cart = getCart();
     const existing = cart.find(function (item) {
       return item.id === productId;
@@ -337,7 +432,8 @@
     function apply() {
       let list = BuildCore.PRODUCTS.slice();
       const categoryValue = category.value;
-      const maxPrice = Number(price.value) || Infinity;
+      const rawPrice = Number(price.value);
+      const maxPrice = rawPrice > 0 ? rawPrice : Infinity;
       const query = search.value.trim().toLowerCase();
 
       if (categoryValue !== "all") {
@@ -366,9 +462,11 @@
         list.sort(function (a, b) { return a.name.localeCompare(b.name, "ru"); });
       }
 
-      if (countEl) countEl.textContent = "Найдено: " + list.length;
+       if (countEl) countEl.textContent = "Найдено: " + list.length;
+       const emptyResult = document.querySelector("[data-catalog-empty]");
+       if (emptyResult) emptyResult.hidden = list.length > 0;
 
-      grid.innerHTML = list
+       grid.innerHTML = list
         .map(function (item) {
           return (
             '<article class="card">' +
@@ -408,7 +506,18 @@
     if (!root) return;
 
     const params = new URLSearchParams(window.location.search);
-    const product = BuildCore.getProduct(params.get("id") || "cpu-i5") || BuildCore.PRODUCTS[0];
+    const productId = (params.get("id") || "").trim();
+    const product = productId ? BuildCore.getProduct(productId) : null;
+    if (!product) {
+      document.title = "Товар не найден — BuildCore";
+      root.innerHTML =
+        '<div class="page-intro">' +
+        '<h1>Товар не найден</h1>' +
+        '<p>Укажите действующий товар из каталога.</p>' +
+        '<a class="button button-primary" href="catalog.html">В каталог</a>' +
+        "</div>";
+      return;
+    }
 
     document.title = product.name + " — BuildCore";
     root.innerHTML =
@@ -462,9 +571,59 @@
     const summary = document.querySelector("[data-cart-summary]");
     const empty = document.querySelector("[data-cart-empty]");
     const form = document.getElementById("order-form");
+    const warning = document.querySelector("[data-build-warning]");
+    const ordersStatus = document.querySelector("[data-orders-status]");
+    const ordersList = document.querySelector("[data-orders-list]");
+    const orderResult = document.querySelector("[data-order-result]");
+
+    async function loadMyOrders() {
+      if (!ordersStatus || !ordersList) return;
+      if (!getSession()) {
+        ordersStatus.textContent = "Войдите, чтобы посмотреть свои заявки.";
+        ordersList.hidden = true;
+        ordersList.innerHTML = "";
+        return;
+      }
+      ordersStatus.textContent = "Загрузка заявок…";
+      ordersList.hidden = true;
+      try {
+        const data = await api("/api/orders?mine=1");
+        const orders = data.orders || [];
+        if (!orders.length) {
+          ordersStatus.textContent = "У вас пока нет заявок.";
+          ordersList.innerHTML = "";
+          return;
+        }
+        ordersStatus.textContent = "Всего заявок: " + orders.length;
+        ordersList.innerHTML =
+          '<table class="build-table"><thead><tr><th scope="col">Номер</th><th scope="col">Дата</th><th scope="col">Состав</th><th scope="col">Сумма</th></tr></thead><tbody>' +
+          orders.map(function (order) {
+            const items = (order.items || []).map(function (item) {
+              return escapeHtml(item.name) + " ×" + escapeHtml(item.qty);
+            }).join(", ");
+            return "<tr>" +
+              "<td>№" + escapeHtml(order.id) + "</td>" +
+              "<td>" + escapeHtml(order.created_at) + "</td>" +
+              "<td>" + (items || "—") + "</td>" +
+              "<td>" + BuildCore.formatPrice(Number(order.total) || 0) + "</td>" +
+              "</tr>";
+          }).join("") + "</tbody></table>";
+        ordersList.hidden = false;
+      } catch (error) {
+        ordersStatus.textContent = error.message || "Не удалось загрузить заявки.";
+      }
+    }
+
+    document.addEventListener("buildcore:authchange", loadMyOrders);
 
     function draw() {
       const cart = getCart();
+      if (warning) {
+        const issues = buildIssues(cart);
+        warning.textContent = issues.join(" ");
+        warning.className = "form-status is-error";
+        warning.hidden = !issues.length;
+      }
       if (!cart.length) {
         tableBody.innerHTML = "";
         if (empty) empty.hidden = false;
@@ -480,24 +639,35 @@
       let total = 0;
       tableBody.innerHTML = cart
         .map(function (item) {
-          const product = BuildCore.getProduct(item.id);
-          if (!product) return "";
-          const line = product.price * item.qty;
-          total += line;
-          return (
-            "<tr>" +
-            '<td data-label="Категория">' + product.categoryLabel + "</td>" +
-            '<td data-label="Комплектующее"><a href="product.html?id=' + product.id + '">' + product.name + "</a></td>" +
-            '<td data-label="Кол-во">' +
-            '<div class="qty-controls">' +
-            '<button type="button" data-qty-dec="' + product.id + '">−</button>' +
-            "<span>" + item.qty + "</span>" +
-            '<button type="button" data-qty-inc="' + product.id + '">+</button>' +
-            "</div></td>" +
-            '<td data-label="Цена">' + BuildCore.formatPrice(line) + "</td>" +
-            '<td data-label=""><button type="button" class="linkish" data-remove="' + product.id + '">Удалить</button></td>' +
-            "</tr>"
-          );
+           const product = BuildCore.getProduct(item.id);
+           if (!product) {
+             return (
+               "<tr>" +
+               '<td data-label="Категория">Нет в каталоге</td>' +
+               '<td data-label="Комплектующее">' + escapeHtml(item.id) + " <span class=\"muted\">(позиция удалена из каталога)</span></td>" +
+               '<td data-label="Кол-во">' + escapeHtml(item.qty) + "</td>" +
+               '<td data-label="Цена">—</td>' +
+               '<td data-label=""><button type="button" class="linkish" data-remove="' + escapeHtml(item.id) + '">Удалить</button></td>' +
+               "</tr>"
+             );
+           }
+           const line = product.price * item.qty;
+           total += line;
+           const single = product.category === "cpu" || product.category === "mb";
+           return (
+             "<tr>" +
+             '<td data-label="Категория">' + escapeHtml(product.categoryLabel) + "</td>" +
+             '<td data-label="Комплектующее"><a href="product.html?id=' + escapeHtml(product.id) + '">' + escapeHtml(product.name) + "</a></td>" +
+             '<td data-label="Кол-во">' +
+             '<div class="qty-controls">' +
+             '<button type="button" data-qty-dec="' + escapeHtml(product.id) + '"' + (single ? " disabled" : "") + '>−</button>' +
+             "<span>" + escapeHtml(item.qty) + "</span>" +
+             '<button type="button" data-qty-inc="' + escapeHtml(product.id) + '"' + (single ? " disabled" : "") + '>+</button>' +
+             "</div></td>" +
+             '<td data-label="Цена">' + BuildCore.formatPrice(line) + "</td>" +
+             '<td data-label=""><button type="button" class="linkish" data-remove="' + escapeHtml(product.id) + '">Удалить</button></td>' +
+             "</tr>"
+           );
         })
         .join("");
 
@@ -523,6 +693,11 @@
       if (!row) return;
 
       if (target.hasAttribute("data-remove")) removeFromCart(id);
+      const product = BuildCore.getProduct(id);
+      if (target.hasAttribute("data-qty-inc") && product && (product.category === "cpu" || product.category === "mb")) {
+        draw();
+        return;
+      }
       if (target.hasAttribute("data-qty-inc")) row.qty += 1;
       if (target.hasAttribute("data-qty-dec")) row.qty = Math.max(1, row.qty - 1);
       if (!target.hasAttribute("data-remove")) setCart(cart);
@@ -546,41 +721,40 @@
           status.className = "form-status is-error";
           return;
         }
+        const issues = buildIssues(cart);
+        if (issues.length) {
+          status.textContent = issues.join(" ");
+          status.className = "form-status is-error";
+          return;
+        }
 
-        let total = 0;
-        const items = cart.map(function (item) {
-          const product = BuildCore.getProduct(item.id);
-          const line = product ? product.price * item.qty : 0;
-          total += line;
-          return {
-            id: item.id,
-            name: product ? product.name : item.id,
-            qty: item.qty,
-            price: product ? product.price : 0,
-          };
-        });
-        const discount = total >= 100000 ? Math.round(total * 0.08) : 0;
-        const pay = total - discount;
+         const items = cart.map(function (item) {
+           return { id: item.id, qty: item.qty };
+         });
 
-        status.textContent = "Отправляем заявку…";
-        status.className = "form-status";
-        try {
-          await api("/api/orders", {
-            method: "POST",
-            body: JSON.stringify({
-              user_id: session.id,
-              phone: document.getElementById("order-phone").value.trim(),
-              comment: document.getElementById("order-comment").value.trim(),
-              items: items,
-              total: pay,
-            }),
-          });
-          setCart([]);
-          form.reset();
-          status.textContent = "Заявка принята. Мы свяжемся с вами для подтверждения.";
-          status.className = "form-status is-ok";
-          toast("Заявка отправлена");
-          draw();
+         status.textContent = "Отправляем заявку…";
+         status.className = "form-status";
+          try {
+            const data = await api("/api/orders", {
+              method: "POST",
+              body: JSON.stringify({
+                phone: document.getElementById("order-phone").value.trim(),
+                comment: document.getElementById("order-comment").value.trim(),
+                items: items,
+              }),
+            });
+           setCart([]);
+           form.reset();
+           const message = "Заявка №" + data.order.id + " принята. Мы свяжемся с вами для подтверждения.";
+           status.textContent = message;
+           status.className = "form-status is-ok";
+           if (orderResult) {
+             orderResult.textContent = message;
+             orderResult.className = "form-status is-ok";
+           }
+           toast("Заявка №" + data.order.id + " отправлена");
+           draw();
+           await loadMyOrders();
         } catch (error) {
           status.textContent = error.message || "Не удалось сохранить заявку.";
           status.className = "form-status is-error";
@@ -589,6 +763,7 @@
     }
 
     draw();
+    loadMyOrders();
   }
 
   function bindContactsForm() {

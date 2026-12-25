@@ -34,10 +34,12 @@
       <p>Добавляйте комплектующие из каталога, меняйте количество и оформляйте заявку. Скидка 8% включается от суммы 100 000 ₽.</p>
     </div>
 
+    <p class="form-status" data-order-result aria-live="polite"></p>
     <p class="panel" data-cart-empty>Сборка пока пустая. Перейдите в <a href="catalog.html">каталог</a> и добавьте детали.</p>
 
     <section class="build-layout">
       <div class="panel">
+        <p class="form-status" data-build-warning aria-live="polite" hidden></p>
         <table class="build-table">
           <thead>
             <tr>
@@ -76,6 +78,12 @@
           <p class="form-status" data-order-status></p>
         </form>
       </aside>
+    </section>
+
+    <section class="section" aria-labelledby="my-orders-title">
+      <h2 class="section-title" id="my-orders-title">Мои заявки</h2>
+      <p class="muted" data-orders-status>Войдите, чтобы посмотреть свои заявки.</p>
+      <div class="panel" data-orders-list hidden></div>
     </section>
   </main>
 

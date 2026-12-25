@@ -38,8 +38,8 @@
       </div>
       <form id="admin-login-form" class="auth-form">
         <div class="field">
-          <label for="admin-login">Логин</label>
-          <input id="admin-login" type="text" required placeholder="admin" autocomplete="username">
+          <label for="admin-login">Email</label>
+          <input id="admin-login" type="email" required placeholder="admin@buildcore.local" autocomplete="username">
         </div>
         <div class="field">
           <label for="admin-password">Пароль</label>
@@ -163,6 +163,15 @@
       else localStorage.removeItem("buildcore_session");
     }
 
+    function escapeHtml(value) {
+      return String(value == null ? "" : value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function showDashboard(show) {
       document.getElementById("admin-login-panel").hidden = show;
       document.getElementById("admin-dashboard").hidden = !show;
@@ -176,20 +185,28 @@
       }
     }
 
+    function authHeaders() {
+      const session = getSession();
+      const headers = { "Content-Type": "application/json" };
+      if (session && session.token) headers.Authorization = "Bearer " + session.token;
+      return headers;
+    }
+
     async function loadAdminData() {
       const session = getSession();
       const status = document.querySelector("[data-admin-status]");
-      if (!session || !session.is_admin) {
+      if (!session || !session.is_admin || !session.token) {
         showDashboard(false);
         return;
       }
       status.textContent = "Загрузка…";
       status.className = "form-status";
       try {
+        const headers = authHeaders();
         const [usersResp, ordersResp, feedbackResp] = await Promise.all([
-          fetch("/api/users?admin_id=" + session.id),
-          fetch("/api/orders?admin_id=" + session.id),
-          fetch("/api/feedback?admin_id=" + session.id),
+          fetch("/api/users", { headers: headers, credentials: "include" }),
+          fetch("/api/orders", { headers: headers, credentials: "include" }),
+          fetch("/api/feedback", { headers: headers, credentials: "include" }),
         ]);
         if (!usersResp.ok || !ordersResp.ok || !feedbackResp.ok) {
           throw new Error("Нет доступа или сервер недоступен");
@@ -214,11 +231,11 @@
           .map(function (user) {
             return (
               "<tr>" +
-              "<td>" + user.id + "</td>" +
-              "<td>" + user.name + "</td>" +
-              "<td>" + user.email + "</td>" +
+              "<td>" + escapeHtml(user.id) + "</td>" +
+              "<td>" + escapeHtml(user.name) + "</td>" +
+              "<td>" + escapeHtml(user.email) + "</td>" +
               "<td>" + (user.is_admin ? "admin" : "client") + "</td>" +
-              "<td>" + user.created_at + "</td>" +
+              "<td>" + escapeHtml(user.created_at) + "</td>" +
               "</tr>"
             );
           })
@@ -227,16 +244,16 @@
         document.getElementById("orders-body").innerHTML = orders
           .map(function (order) {
             const items = (order.items || [])
-              .map(function (item) { return item.name + " ×" + item.qty; })
+              .map(function (item) { return escapeHtml(item.name) + " ×" + escapeHtml(item.qty); })
               .join(", ");
             return (
               "<tr>" +
-              "<td>" + order.id + "</td>" +
-              "<td>" + (order.user_name || order.user_id) + "<br><span class='muted'>" + (order.user_email || "") + "</span></td>" +
-              "<td>" + order.phone + "</td>" +
+              "<td>" + escapeHtml(order.id) + "</td>" +
+              "<td>" + escapeHtml(order.user_name || order.user_id) + "<br><span class='muted'>" + escapeHtml(order.user_email || "") + "</span></td>" +
+              "<td>" + escapeHtml(order.phone) + "</td>" +
               "<td>" + new Intl.NumberFormat("ru-RU").format(order.total) + " ₽</td>" +
               "<td>" + (items || "—") + "</td>" +
-              "<td>" + order.created_at + "</td>" +
+              "<td>" + escapeHtml(order.created_at) + "</td>" +
               "</tr>"
             );
           })
@@ -244,15 +261,15 @@
 
         document.getElementById("feedback-body").innerHTML = feedback
           .map(function (item) {
-            const msg = String(item.message || "").replace(/</g, "&lt;");
+            const msg = escapeHtml(item.message || "");
             return (
               "<tr>" +
-              "<td>" + item.id + "</td>" +
-              "<td>" + item.name + "</td>" +
-              "<td>" + item.email + "</td>" +
-              "<td>" + (item.topic || "—") + "</td>" +
+              "<td>" + escapeHtml(item.id) + "</td>" +
+              "<td>" + escapeHtml(item.name) + "</td>" +
+              "<td>" + escapeHtml(item.email) + "</td>" +
+              "<td>" + escapeHtml(item.topic || "—") + "</td>" +
               "<td style='white-space:normal;max-width:28rem'>" + msg + "</td>" +
-              "<td>" + item.created_at + "</td>" +
+              "<td>" + escapeHtml(item.created_at) + "</td>" +
               "</tr>"
             );
           })
@@ -275,6 +292,7 @@
         const response = await fetch("/api/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          credentials: "include",
           body: JSON.stringify({
             email: document.getElementById("admin-login").value.trim(),
             password: document.getElementById("admin-password").value,
@@ -287,7 +305,7 @@
         if (!data.user.is_admin) {
           throw new Error("Этот аккаунт не является сотрудником");
         }
-        setSession(data.user);
+        setSession(Object.assign({}, data.user, { token: data.token }));
         status.textContent = "Вход выполнен";
         status.className = "form-status is-ok";
         showDashboard(true);
